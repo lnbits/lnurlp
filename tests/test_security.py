@@ -26,6 +26,7 @@ from websockets.http11 import Response
 
 from .. import crud, helpers, migrations, tasks, views_api, views_lnurl
 from ..models import CreatePayLinkData, PayLinkInvoice
+from .fakes import FakeRelay, make_event
 
 
 @pytest.fixture
@@ -166,9 +167,10 @@ def callback_sender(link, payment, monkeypatch):
         "AsyncClient",
         lambda **kwargs: client_class(transport=httpx.MockTransport(handler), **kwargs),
     )
-    websocket = SimpleNamespace(send=AsyncMock(), recv=AsyncMock(return_value='["OK"]'))
+    websocket = FakeRelay()
     connection = Mock(
-        __aenter__=AsyncMock(return_value=websocket), __aexit__=AsyncMock()
+        __aenter__=AsyncMock(return_value=websocket),
+        __aexit__=AsyncMock(return_value=False),
     )
     connect_relay = Mock(return_value=connection)
     monkeypatch.setattr(tasks.websockets, "connect", connect_relay)
@@ -178,7 +180,8 @@ def callback_sender(link, payment, monkeypatch):
     async def send(url):
         if url.startswith(("ws:", "wss:")):
             before = connect_relay.call_count
-            await tasks._send_to_relay(url, "message")
+            private_key = PrivateKey()
+            await tasks._send_to_relay(url, make_event(private_key), private_key)
             return connect_relay.call_count > before
         link.webhook_url = url
         await tasks.send_webhook(payment, link)
@@ -745,9 +748,14 @@ async def test_webhook_only_retries_connection_failures(
 @pytest.mark.parametrize("error_type", [OSError, asyncio.TimeoutError])
 @pytest.mark.parametrize("connected", [False, True])
 async def test_relay_only_retries_before_sending(monkeypatch, error_type, connected):
+    private_key = PrivateKey()
+    event = make_event(private_key)
     error = error_type("secret URL/token")
     first_socket = SimpleNamespace(send=AsyncMock(), recv=AsyncMock(side_effect=error))
-    second_socket = SimpleNamespace(send=AsyncMock(), recv=AsyncMock(return_value="OK"))
+    second_socket = SimpleNamespace(
+        send=AsyncMock(),
+        recv=AsyncMock(return_value=json.dumps(["OK", event.id, True, ""])),
+    )
     first = Mock(
         __aenter__=AsyncMock(
             return_value=first_socket, side_effect=None if connected else error
@@ -772,10 +780,10 @@ async def test_relay_only_retries_before_sending(monkeypatch, error_type, connec
     )
     log = Mock()
     monkeypatch.setattr(tasks, "logger", log)
-    await tasks._send_to_relay("wss://relay.example", "message")
+    await tasks._send_to_relay("wss://relay.example", event, private_key)
     assert connect.call_count == (1 if connected else 2)
     if connected:
-        first_socket.send.assert_awaited_once_with("message")
+        first_socket.send.assert_awaited_once_with(event.to_message())
         second_socket.send.assert_not_awaited()
         log.warning.assert_called_once_with(
             "LNURLp relay delivery failed: {}", error_type.__name__
@@ -785,34 +793,39 @@ async def test_relay_only_retries_before_sending(monkeypatch, error_type, connec
             "8.8.8.8",
             "1.1.1.1",
         ]
-        second_socket.send.assert_awaited_once_with("message")
+        second_socket.send.assert_awaited_once_with(event.to_message())
         log.warning.assert_not_called()
 
 
 @pytest.mark.anyio
 async def test_relay_pins_address_and_blocks_private_target(monkeypatch):
     loop = asyncio.get_running_loop()
+    private_key = PrivateKey()
+    event = make_event(private_key)
     resolve = AsyncMock(
         return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
     )
     monkeypatch.setattr(loop, "getaddrinfo", resolve)
     connect = Mock()
     monkeypatch.setattr(tasks.websockets, "connect", connect)
-    await tasks._send_to_relay("wss://relay.example", "message")
+    await tasks._send_to_relay("wss://relay.example", event, private_key)
     connect.assert_not_called()
     resolve.return_value = [
         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))
     ]
-    websocket = SimpleNamespace(send=AsyncMock(), recv=AsyncMock(return_value='["OK"]'))
+    websocket = SimpleNamespace(
+        send=AsyncMock(),
+        recv=AsyncMock(return_value=json.dumps(["OK", event.id, True, ""])),
+    )
     connection = Mock(
         __aenter__=AsyncMock(return_value=websocket), __aexit__=AsyncMock()
     )
     connect.return_value = connection
-    await tasks._send_to_relay("wss://relay.example", "message")
+    await tasks._send_to_relay("wss://relay.example", event, private_key)
     assert connect.call_args.kwargs["host"] == "8.8.8.8"
     assert connect.call_args.kwargs["port"] == 443
     assert connect.call_args.kwargs["proxy"] is None
-    websocket.send.assert_awaited_once_with("message")
+    websocket.send.assert_awaited_once_with(event.to_message())
 
 
 @pytest.mark.anyio
