@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import time
 
 import httpx
 import websockets
@@ -11,6 +12,7 @@ from lnbits.task_manager import task_manager
 from lnbits.tasks import register_invoice_listener
 from loguru import logger
 from pynostr.event import Event
+from pynostr.key import PrivateKey
 
 from .crud import claim_pay_link_invoice, get_or_create_lnurlp_settings, get_pay_link
 from .helpers import (
@@ -173,12 +175,14 @@ async def send_zap(payment: Payment):
     zap_receipt.sign(settings.private_key.hex())
     relays = next(tag[1:] for tag in event.tags if tag[0] == "relays")[:50]
     for relay in relays:
-        task_manager.create_task(_send_to_relay(relay, zap_receipt.to_message()))
+        task_manager.create_task(
+            _send_to_relay(relay, zap_receipt, settings.private_key)
+        )
 
     return zap_receipt
 
 
-async def _send_to_relay(relay_url: str, event_message: str) -> None:
+async def _send_to_relay(relay_url: str, event: Event, private_key: PrivateKey) -> None:
     try:
         url = httpx.URL(relay_url)
         addresses = await resolve_relay_addresses(url)
@@ -195,11 +199,59 @@ async def _send_to_relay(relay_url: str, event_message: str) -> None:
                     max_size=16384,
                 ) as websocket:
                     connected = True
-                    await websocket.send(event_message)
-                    await asyncio.wait_for(websocket.recv(), timeout=5)
+                    await websocket.send(event.to_message())
+                    await _wait_for_ok(websocket, relay_url, event, private_key)
                 return
             except (OSError, asyncio.TimeoutError):
                 if connected or address == addresses[-1]:
                     raise
     except Exception as exc:
+        # The exception message can carry the user-supplied relay URL (and any
+        # token in it), so log the type only, as elsewhere in this extension.
         logger.warning("LNURLp relay delivery failed: {}", type(exc).__name__)
+
+
+async def _wait_for_ok(
+    websocket, relay_url: str, event: Event, private_key: PrivateKey
+) -> None:
+    """Wait for the relay's verdict, authenticating first if it asks (NIP-42).
+
+    Relays that gate writes behind NIP-42 answer the first EVENT with an AUTH
+    challenge. Reading that challenge as an acknowledgement made every delivery
+    look successful while the event was never stored, so complete the handshake
+    and re-publish before trusting the relay.
+    """
+    auth_event = None
+    republished = False
+    while True:
+        message = json.loads(await asyncio.wait_for(websocket.recv(), timeout=5))
+        if not isinstance(message, list) or not message:
+            continue
+        if message[0] == "AUTH" and len(message) > 1 and auth_event is None:
+            auth_event = Event(
+                kind=22242,
+                tags=[["relay", relay_url], ["challenge", message[1]]],
+                content="",
+                created_at=int(time.time()),
+            )
+            auth_event.sign(private_key.hex())
+            await websocket.send(json.dumps(["AUTH", auth_event.to_dict()]))
+        elif message[0] == "OK" and len(message) > 3:
+            accepted, reason = message[2], message[3]
+            if auth_event is not None and message[1] == auth_event.id:
+                if not accepted:
+                    raise ValueError(f"relay authentication failed: {reason}")
+                if not republished:
+                    await websocket.send(event.to_message())
+                    republished = True
+            elif message[1] == event.id:
+                if accepted:
+                    return
+                if not republished and "auth-required" in (reason or ""):
+                    # The relay wants authentication before it looks at the
+                    # event; its AUTH challenge should arrive on this connection.
+                    continue
+                raise ValueError(f"relay rejected the event: {reason}")
+        elif message[0] == "CLOSED":
+            detail = message[1] if len(message) > 1 else ""
+            raise ValueError(f"relay closed the connection: {detail}")
