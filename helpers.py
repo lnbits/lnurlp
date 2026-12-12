@@ -10,6 +10,11 @@ from lnurl import encode as lnurl_encode
 from pynostr.event import Event
 from pynostr.key import PrivateKey
 
+# A private zap keeps its encrypted zap request in the `anon` tag (Amethyst,
+# Damus), so the value is a whole signed event rather than a hint. Give it
+# room, still bounded by the 16KB limit on the request itself.
+_ANON_VALUE_LIMIT = 8192
+
 
 def parse_nostr_private_key(key: str) -> PrivateKey:
     if key.startswith("nsec"):
@@ -77,8 +82,12 @@ def validate_zap_request(nostr: str, amount: int, nostr_pubkey: str) -> Event:
             or not 1 <= len(tags) <= 128
             or any(
                 not isinstance(tag, list)
-                or len(tag) < 2
-                or any(not isinstance(value, str) or len(value) > 2048 for value in tag)
+                or not tag
+                or any(
+                    not isinstance(value, str)
+                    or len(value) > (_ANON_VALUE_LIMIT if tag[0] == "anon" else 2048)
+                    for value in tag
+                )
                 for tag in tags
             )
         ):
@@ -90,6 +99,9 @@ def validate_zap_request(nostr: str, amount: int, nostr_pubkey: str) -> Event:
                 raise ValueError("Invalid zap request tags.")
             if not values:
                 continue
+            if not values[0]:
+                # Only `anon` may be valueless; every other tag carries data.
+                raise ValueError("Invalid zap request tags.")
             value = values[0][0]
             if name in {"p", "e", "P"} and not _is_hex_key(value):
                 raise ValueError("Invalid zap request public key or event id.")
