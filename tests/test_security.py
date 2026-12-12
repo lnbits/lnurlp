@@ -352,11 +352,35 @@ def zap_request(**changes):
         zap_request(
             tags=[["p", "00" * 32], ["P", "11" * 32], ["relays", "wss://relay.example"]]
         ),
+        zap_request(tags=[["p", "00" * 32], ["relays", "wss://relay.example"], []]),
+        zap_request(
+            tags=[
+                ["p", "00" * 32],
+                ["relays", "wss://relay.example"],
+                ["anon", "a" * 8193],
+            ]
+        ),
     ],
 )
 def test_invalid_zap_requests_are_rejected(nostr):
     with pytest.raises(ValueError, match="Invalid zap request"):
         helpers.validate_zap_request(nostr, 21000, "00" * 32)
+
+
+@pytest.mark.parametrize(
+    "anon",
+    [
+        ["anon"],  # anonymous zap: throwaway key, the marker carries no value
+        ["anon", ""],  # private zap before the client fills in the encrypted request
+        ["anon", "pzap1" + "q" * 4000 + "_iv1qqqq"],  # private zap: encrypted request
+    ],
+)
+def test_anonymous_and_private_zap_requests_are_accepted(anon):
+    # Amethyst signs an anonymous zap with a throwaway key and marks it with a
+    # valueless `anon` tag, and hides a private zap's request in the same tag.
+    tags = [["p", "00" * 32], ["relays", "wss://relay.example"], anon]
+    event = helpers.validate_zap_request(zap_request(tags=tags), 21000, "00" * 32)
+    assert event.kind == 9734
 
 
 def test_zap_signature_and_event_id_are_checked():
